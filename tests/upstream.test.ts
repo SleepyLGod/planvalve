@@ -524,6 +524,67 @@ test("subscription translates a function turn and carries its result into the ne
   assert.equal(sent[2]!.tools[0].tools[0].strict, true);
 });
 
+for (const streamed of [true, false]) {
+  test(`subscription rejects oversized function arguments ${streamed ? "during streaming" : "at completion"}`, async (t) => {
+    const argumentsJson = JSON.stringify({
+      value: "x".repeat(2 * 1024 * 1024),
+    });
+    const middle = Math.floor(argumentsJson.length / 2);
+    const fragments = [
+      argumentsJson.slice(0, middle),
+      argumentsJson.slice(middle),
+    ];
+    const events = [
+      ...(streamed
+        ? fragments.map((delta) => ({
+            type: "response.function_call_arguments.delta",
+            delta,
+          }))
+        : []),
+      {
+        type: "response.completed",
+        response: {
+          status: "completed",
+          output: [
+            {
+              type: "function_call",
+              call_id: call.id,
+              namespace: "client_functions",
+              name: call.function.name,
+              arguments: argumentsJson,
+            },
+          ],
+          usage: { input_tokens: 58, output_tokens: 13, total_tokens: 71 },
+        },
+      },
+    ];
+    const gateway = server(
+      async () =>
+        new Response(
+          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        ),
+      { upstream: "chatgpt-subscription" },
+    );
+    t.after(() => gateway.close());
+    const url = await gateway.listen();
+    const response = await fetch(url + "/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer test-local-secret" },
+      body: JSON.stringify({
+        ...request,
+        tools: [tool],
+        tool_choice: "required",
+      }),
+    });
+    assert.equal(response.status, 502);
+    assert.equal((await response.json()).error.code, "response_too_large");
+    assert.equal(
+      gateway.records[0]!.usage?.total_tokens,
+      streamed ? undefined : 71,
+    );
+  });
+}
+
 test("configured HTTP concurrency reaches four while request budget cannot oversend", async (t) => {
   for (const [concurrency, maxRequests] of [
     [1, null],
