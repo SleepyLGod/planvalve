@@ -2,6 +2,7 @@ import { Ajv } from "ajv";
 import type { ValidateFunction } from "ajv";
 import { GatewayError, type ObjectValue, type LedgerRecord } from "./types.ts";
 export const MAX_REQUEST_BYTES = 1024 * 1024;
+const FUNCTION_NAMESPACE = "client_functions";
 const ajv = new Ajv({
   strictSchema: true,
   strictTypes: false,
@@ -75,7 +76,11 @@ function functionDefinition(value: unknown): boolean {
     (f.strict == null || typeof f.strict === "boolean")
   );
 }
-function chatOptions(value: ObjectValue, payload: ObjectValue): void {
+function applyOptions(
+  value: ObjectValue,
+  payload: ObjectValue,
+  protocol: "responses" | "chat",
+): void {
   const { tools, tool_choice: choice, reasoning_effort: effort } = value;
   if (tools !== undefined) {
     if (
@@ -84,9 +89,25 @@ function chatOptions(value: ObjectValue, payload: ObjectValue): void {
       !tools.every(functionDefinition)
     )
       invalid("Expected function tool definitions");
-    payload.tools = tools;
+    payload.tools =
+      protocol === "chat"
+        ? tools
+        : [
+            {
+              type: "namespace",
+              name: FUNCTION_NAMESPACE,
+              description: "Functions supplied by the client.",
+              // Responses may enable strictness by default; Chat Completions does not.
+              tools: tools.map((t) => ({
+                type: "function",
+                strict: false,
+                ...t.function,
+              })),
+            },
+          ];
   }
   if (choice !== undefined) {
+    let translatedChoice = choice;
     if (object(choice)) {
       const fn = choice.function;
       if (
@@ -101,13 +122,15 @@ function chatOptions(value: ObjectValue, payload: ObjectValue): void {
         !tools.some((t) => t.function.name === fn.name)
       )
         invalid("Named tool_choice must match a declared function");
+      if (protocol === "responses")
+        translatedChoice = { type: "function", name: fn.name };
     } else if (choice === "required") {
       if (tools === undefined)
         invalid("Required tool_choice needs at least one tool");
     } else if (choice !== "auto" && choice !== "none") {
       invalid("Unsupported tool_choice");
     }
-    payload.tool_choice = choice;
+    payload.tool_choice = translatedChoice;
   }
   if (effort !== undefined) {
     if (
@@ -120,6 +143,53 @@ function chatOptions(value: ObjectValue, payload: ObjectValue): void {
     payload.reasoning_effort = effort;
   }
 }
+
+export function responsesCompletion(
+  payload: ObjectValue,
+  output: unknown,
+  text: string,
+): string | FunctionTurn {
+  const choice = payload.tool_choice;
+  const forced = object(choice) ? choice.name : undefined;
+  const items = Array.isArray(output)
+    ? output.filter((item) => item?.type === "function_call")
+    : [];
+  if (items.length === 0 && choice !== "required" && forced === undefined)
+    return text;
+  const namespace = Array.isArray(payload.tools) ? payload.tools[0] : undefined;
+  const offered = new Set(
+    Array.isArray(namespace?.tools)
+      ? namespace.tools.map((tool: ObjectValue) => tool.name)
+      : [],
+  );
+  const calls = items.map((item) => ({
+    id: item.call_id,
+    type: "function",
+    function: { name: item.name, arguments: item.arguments },
+  }));
+  if (
+    choice === "none" ||
+    !functionCalls(calls) ||
+    items.some(
+      (item) =>
+        (item.namespace !== undefined &&
+          item.namespace !== FUNCTION_NAMESPACE) ||
+        (item.status !== undefined && item.status !== "completed") ||
+        !offered.has(item.name) ||
+        (forced !== undefined && item.name !== forced),
+    )
+  )
+    throw new GatewayError(
+      502,
+      "upstream_incomplete",
+      "Upstream did not return the requested function call turn",
+    );
+  return {
+    finish_reason: "tool_calls",
+    message: { role: "assistant", content: text || null, tool_calls: calls },
+  };
+}
+
 export function translate(
   value: unknown,
   profile: "strict" | "lotus",
@@ -152,6 +222,8 @@ export function translate(
     "response_format",
     "stream",
     "n",
+    "tools",
+    "tool_choice",
   ]);
   const standard = new Set([
     "temperature",
@@ -160,8 +232,7 @@ export function translate(
     "max_completion_tokens",
   ]);
   if (protocol === "chat")
-    for (const key of [...standard, "tools", "tool_choice", "reasoning_effort"])
-      accepted.add(key);
+    for (const key of [...standard, "reasoning_effort"]) accepted.add(key);
   for (const [key, v] of Object.entries(value)) {
     if (accepted.has(key)) continue;
     if (profile === "lotus" && omit.has(key))
@@ -176,8 +247,8 @@ export function translate(
     else invalid(`Unsupported parameter: ${key}`);
   }
   const pendingCalls = new Set<string>();
-  const input = value.messages.map((message) => {
-    if (protocol === "chat" && object(message)) {
+  const input = value.messages.flatMap<ObjectValue>((message) => {
+    if (object(message)) {
       if (pendingCalls.size && message.role !== "tool")
         invalid("Missing tool results before the next message");
       if (
@@ -187,7 +258,19 @@ export function translate(
         (message.content == null || typeof message.content === "string")
       ) {
         for (const call of message.tool_calls) pendingCalls.add(call.id);
-        return message;
+        if (protocol === "chat") return message;
+        return [
+          ...(message.content == null
+            ? []
+            : [{ role: "assistant", content: message.content }]),
+          ...message.tool_calls.map((call) => ({
+            type: "function_call",
+            call_id: call.id,
+            namespace: FUNCTION_NAMESPACE,
+            name: call.function.name,
+            arguments: call.function.arguments,
+          })),
+        ];
       }
       if (
         message.role === "tool" &&
@@ -198,7 +281,13 @@ export function translate(
       ) {
         if (!pendingCalls.delete(message.tool_call_id))
           invalid("Tool result has no matching pending call");
-        return message;
+        return protocol === "chat"
+          ? message
+          : {
+              type: "function_call_output",
+              call_id: message.tool_call_id,
+              output: message.content,
+            };
       }
     }
     if (
@@ -264,8 +353,8 @@ export function translate(
       payload.text = { format: { type: "json_schema", ...s } };
     } else invalid("Unsupported response_format");
   }
+  applyOptions(value, payload, protocol);
   if (protocol === "chat") {
-    chatOptions(value, payload);
     delete payload.text;
     if (value.response_format !== undefined)
       payload.response_format = value.response_format;

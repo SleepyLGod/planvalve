@@ -8,7 +8,7 @@ import { validateConfig } from "../src/config.ts";
 import { History } from "../src/history.ts";
 import { officialUpstream } from "../src/upstream.ts";
 import { Redactor } from "../src/privacy.ts";
-import { translate } from "../src/compatibility.ts";
+import { responsesCompletion, translate } from "../src/compatibility.ts";
 import type { LedgerRecord } from "../src/types.ts";
 test("request records and dispatch callbacks remain isolated under reversed completion", async () => {
   const calls = [0, 0];
@@ -108,6 +108,11 @@ function server(send: typeof fetch, extra = {}) {
       fetch: send,
       apiKey: "test-upstream-secret",
       localKey: "test-local-secret",
+      subscription: {
+        accessToken: async () => "test-subscription-secret",
+        status: () => ({ state: "authorized" }),
+        close() {},
+      },
     },
   );
 }
@@ -373,10 +378,9 @@ test("invalid Platform tool turns fail without replay and preserve observed usag
   }
 });
 
-test("Platform-only parameters are never silently accepted by the subscription", () => {
+test("unsupported parameters and mismatched tool history are rejected", () => {
   for (const extra of [
-    { tools: [tool] },
-    { tool_choice: "auto" },
+    { tool_choice: "required" },
     { reasoning_effort: "none" },
     { messages: [toolMessage] },
     { messages: [{ role: "tool", tool_call_id: call.id, content: "x" }] },
@@ -400,6 +404,124 @@ test("Platform-only parameters are never silently accepted by the subscription",
     assert.throws(() =>
       translate({ ...request, ...extra }, "strict", request.model, "chat"),
     );
+});
+
+test("subscription preserves tool choice and rejects unexpected function calls", () => {
+  const payload = (tool_choice: unknown) =>
+    translate(
+      { ...request, tools: [tool], tool_choice },
+      "strict",
+      request.model,
+    ).payload;
+  const named = payload({ type: "function", function: { name: "lookup" } });
+  assert.deepEqual(named.tool_choice, { type: "function", name: "lookup" });
+  const item = {
+    type: "function_call",
+    call_id: call.id,
+    name: call.function.name,
+    arguments: call.function.arguments,
+  };
+  assert.equal(responsesCompletion(payload("auto"), [], "text"), "text");
+  assert.deepEqual(responsesCompletion(named, [item], ""), {
+    finish_reason: "tool_calls",
+    message: toolMessage,
+  });
+  for (const [options, output] of [
+    [named, [{ ...item, name: "unknown" }]],
+    [named, [{ ...item, status: "incomplete" }]],
+    [payload("none"), [item]],
+  ] as const)
+    assert.throws(() => responsesCompletion(options, output, "text"), {
+      code: "upstream_incomplete",
+    });
+});
+
+test("subscription translates a function turn and carries its result into the next request", async (t) => {
+  const sent: Record<string, any>[] = [];
+  const responseItem = {
+    type: "function_call",
+    id: "response-item-id",
+    call_id: call.id,
+    namespace: "client_functions",
+    name: call.function.name,
+    arguments: call.function.arguments,
+    status: "completed",
+  };
+  const gateway = server(
+    async (url, init) => {
+      assert.equal(String(url), "https://api.openai.com/v1/responses");
+      sent.push(JSON.parse(String(init!.body)));
+      const events = [
+        ...(sent.length > 1
+          ? [{ type: "response.output_text.delta", delta: "reviewed" }]
+          : []),
+        {
+          type: "response.completed",
+          response: {
+            status: "completed",
+            output: sent.length === 1 ? [responseItem] : [],
+            usage: { input_tokens: 58, output_tokens: 13, total_tokens: 71 },
+          },
+        },
+      ];
+      return new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      );
+    },
+    { upstream: "chatgpt-subscription" },
+  );
+  t.after(() => gateway.close());
+  const url = (await gateway.listen()) + "/v1/chat/completions";
+  const post = (options: Record<string, unknown>) =>
+    fetch(url, {
+      method: "POST",
+      headers: { authorization: "Bearer test-local-secret" },
+      body: JSON.stringify({ ...request, ...options }),
+    });
+
+  const first = await post({ tools: [tool], tool_choice: "required" });
+  assert.equal(first.status, 200);
+  const { choices, usage } = await first.json();
+  assert.equal(choices[0].finish_reason, "tool_calls");
+  assert.deepEqual(choices[0].message, toolMessage);
+  assert.equal(usage.total_tokens, 71);
+  assert.deepEqual(sent[0]!.tools, [
+    {
+      type: "namespace",
+      name: "client_functions",
+      description: "Functions supplied by the client.",
+      tools: [{ type: "function", ...tool.function, strict: false }],
+    },
+  ]);
+  assert.equal(sent[0]!.tool_choice, "required");
+
+  const second = await post({
+    messages: [
+      ...request.messages,
+      choices[0].message,
+      { role: "tool", tool_call_id: call.id, content: "done" },
+    ],
+  });
+  assert.equal(second.status, 200);
+  assert.deepEqual(sent[1]!.input.slice(-2), [
+    {
+      type: "function_call",
+      call_id: call.id,
+      namespace: "client_functions",
+      name: call.function.name,
+      arguments: call.function.arguments,
+    },
+    { type: "function_call_output", call_id: call.id, output: "done" },
+  ]);
+
+  const missing = await post({
+    tools: [{ ...tool, function: { ...tool.function, strict: true } }],
+    tool_choice: "required",
+  });
+  assert.equal(missing.status, 502);
+  assert.equal((await missing.json()).error.code, "upstream_incomplete");
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2]!.tools[0].tools[0].strict, true);
 });
 
 test("configured HTTP concurrency reaches four while request budget cannot oversend", async (t) => {

@@ -8,6 +8,7 @@ import {
   normalizeUsage,
   functionCalls,
   MAX_REQUEST_BYTES,
+  responsesCompletion,
   type FunctionTurn,
 } from "./compatibility.ts";
 import { GatewayError, type LedgerRecord, type ObjectValue } from "./types.ts";
@@ -93,7 +94,7 @@ export function captureUsage(
     record.usageCompleteness = "missing";
   }
 }
-export async function responsesText(
+export async function collectResponses(
   client: OpenAI,
   payload: ObjectValue,
   signal: AbortSignal,
@@ -101,7 +102,7 @@ export async function responsesText(
   redact: Redactor,
   onFailure: (error: GatewayError) => void = () => {},
   timing?: RequestTiming,
-): Promise<string> {
+): Promise<string | FunctionTurn> {
   const fail = (rawCode: unknown, fallback = "upstream_failed") => {
     const code =
       typeof rawCode === "string" && /^[a-zA-Z0-9_]{1,100}$/.test(rawCode)
@@ -141,6 +142,8 @@ export async function responsesText(
       if (event.type === "response.output_text.delta") {
         if (event.delta) timing?.text();
         text += event.delta;
+      } else if (event.type === "response.function_call_arguments.delta") {
+        if (event.delta) timing?.toolArguments();
       } else if (
         event.type === "response.refusal.delta" ||
         event.type === "response.refusal.done"
@@ -217,7 +220,13 @@ export async function responsesText(
       "Text deltas disagree with done text",
     );
   if (!record.usage) normalizeUsage(record.rawUsage);
-  return text;
+  const completion = responsesCompletion(
+    payload,
+    terminal.response.output,
+    text,
+  );
+  if (typeof completion !== "string") timing?.markToolTurn();
+  return completion;
 }
 /** Fixed official endpoints, explicit credentials, no SDK environment discovery or retries. */
 export function officialUpstream(
@@ -306,7 +315,7 @@ export function officialUpstream(
       });
       try {
         if (kind === "chatgpt-subscription")
-          return await responsesText(
+          return await collectResponses(
             client,
             payload,
             signal,
