@@ -8,6 +8,7 @@ import {
   normalizeUsage,
   functionCalls,
   MAX_REQUEST_BYTES,
+  responsesCompletion,
   type FunctionTurn,
 } from "./compatibility.ts";
 import { GatewayError, type LedgerRecord, type ObjectValue } from "./types.ts";
@@ -93,7 +94,7 @@ export function captureUsage(
     record.usageCompleteness = "missing";
   }
 }
-export async function responsesText(
+export async function collectResponses(
   client: OpenAI,
   payload: ObjectValue,
   signal: AbortSignal,
@@ -101,7 +102,15 @@ export async function responsesText(
   redact: Redactor,
   onFailure: (error: GatewayError) => void = () => {},
   timing?: RequestTiming,
-): Promise<string> {
+): Promise<string | FunctionTurn> {
+  const checkOutputSize = (length: number) => {
+    if (length > 2 * 1024 * 1024)
+      throw new GatewayError(
+        502,
+        "response_too_large",
+        "Upstream completion exceeds 2 MiB",
+      );
+  };
   const fail = (rawCode: unknown, fallback = "upstream_failed") => {
     const code =
       typeof rawCode === "string" && /^[a-zA-Z0-9_]{1,100}$/.test(rawCode)
@@ -122,6 +131,7 @@ export async function responsesText(
     return failure;
   };
   let refused = false;
+  let streamedArgumentsLength = 0;
   let text = "",
     doneText: string | undefined,
     terminal: any;
@@ -141,6 +151,11 @@ export async function responsesText(
       if (event.type === "response.output_text.delta") {
         if (event.delta) timing?.text();
         text += event.delta;
+      } else if (event.type === "response.function_call_arguments.delta") {
+        if (event.delta) {
+          streamedArgumentsLength += event.delta.length;
+          timing?.toolArguments();
+        }
       } else if (
         event.type === "response.refusal.delta" ||
         event.type === "response.refusal.done"
@@ -176,12 +191,7 @@ export async function responsesText(
         if (record.usage) timing?.completedUpstream();
         break; // SDK iterator cleanup cancels the body; completion does not require EOF.
       } else if (event.type === "error") throw fail(event.code);
-      if (text.length > 2 * 1024 * 1024)
-        throw new GatewayError(
-          502,
-          "response_too_large",
-          "Upstream text exceeds 2 MiB",
-        );
+      checkOutputSize(text.length + streamedArgumentsLength);
     }
   } catch (error) {
     // Named SSE errors are thrown by the SDK instead of yielded as events.
@@ -217,7 +227,22 @@ export async function responsesText(
       "Text deltas disagree with done text",
     );
   if (!record.usage) normalizeUsage(record.rawUsage);
-  return text;
+  const completion = responsesCompletion(
+    payload,
+    terminal.response.output,
+    text,
+  );
+  if (typeof completion !== "string") {
+    // Completed calls may arrive without deltas. Check the final output independently.
+    checkOutputSize(
+      completion.message.tool_calls.reduce(
+        (length, call) => length + call.function.arguments.length,
+        text.length,
+      ),
+    );
+    timing?.markToolTurn();
+  }
+  return completion;
 }
 /** Fixed official endpoints, explicit credentials, no SDK environment discovery or retries. */
 export function officialUpstream(
@@ -306,7 +331,7 @@ export function officialUpstream(
       });
       try {
         if (kind === "chatgpt-subscription")
-          return await responsesText(
+          return await collectResponses(
             client,
             payload,
             signal,
