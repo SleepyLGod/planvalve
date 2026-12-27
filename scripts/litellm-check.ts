@@ -297,7 +297,10 @@ try {
     const record = gateway.records[0]!;
     if (test.error) {
       assert.equal(record.endReason, test.errorCode, test.name);
-      assert.equal(gateway.status().queue.paused, true, test.name);
+      const localFailure =
+        test.name === "invalid-json" || test.name === "schema-mismatch";
+      assert.equal(gateway.status().queue.paused, !localFailure, test.name);
+      if (localFailure) assert.equal(record.usage!.total_tokens, 71, test.name);
     } else {
       assert.equal(record.status, "completed", test.name);
       assert.equal(record.usage!.total_tokens, 71, test.name);
