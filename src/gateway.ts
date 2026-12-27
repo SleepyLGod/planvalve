@@ -11,7 +11,7 @@ import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import {
   officialUpstream,
   captureResponse,
-  responsesText,
+  collectResponses,
   type CredentialSource,
 } from "./upstream.ts";
 import { Redactor } from "./privacy.ts";
@@ -546,9 +546,9 @@ export function createGateway(
               observeUpstream(current);
               return tracked.response;
             });
-        const offlineText = async () => {
+        const offlineCompletion = async () => {
           try {
-            return await responsesText(
+            return await collectResponses(
               client!,
               translated.payload,
               signal,
@@ -570,7 +570,7 @@ export function createGateway(
                 onDispatch,
                 requestTiming,
               )
-            : await offlineText();
+            : await offlineCompletion();
           if (typeof completion === "string")
             translated.validateText(completion);
           const decision = rateDecision(

@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { createGateway } from "../src/gateway.ts";
-import { subscriptionFetch } from "../src/probe-transport.ts";
+import { createProbeTransport } from "../src/probe-transport.ts";
 import { render, initialView } from "../src/view.ts";
 import { readMonitor } from "../src/monitor.ts";
 process.umask(0o077);
@@ -205,7 +205,7 @@ async function run(): Promise<void> {
     models.find((x) => /nano|mini|luna/i.test(x)) ??
     models[0];
   if (!model) throw Error("No suitable model in selected account");
-  const live = subscriptionFetch(
+  const live = createProbeTransport(
     credentials!.access_token,
     (attempt, body) => {
       if (finished) throw Error("Probe ended; model request blocked");
@@ -251,7 +251,7 @@ async function run(): Promise<void> {
       minStartIntervalMs: 3000,
       upstreamTimeoutMs: 90000,
     },
-    { model, fetch: live },
+    { model, fetch: live.fetch },
   );
   const url = await gateway.listen();
   console.log(
@@ -290,6 +290,7 @@ async function run(): Promise<void> {
   ];
   for (const item of requests) {
     if (finished) return;
+    live.expect(item.request);
     const response = await complete(url, item.request);
     const content = response.body.choices?.[0]?.message?.content;
     const passed =

@@ -18,13 +18,17 @@ Accept a single configured model, a nonempty message list, n omitted or 1, and s
 
 API Key supports temperature, top_p, max_tokens and max_completion_tokens. Subscription strict rejects unsupported parameters; the optional LOTUS profile records explicit omissions, not enforced settings. Supported fields have the same meaning regardless of client library.
 
-**Platform API key only: function calls.** PlanValve forwards `tools`, `tool_choice` (auto, none, required, or a named function) and an explicit `reasoning_effort`. Returned function calls must be declared for this request and respect its tool choice: `none` disallows a call, `required` requires a call, and a named choice requires that function. The gateway never executes tools. The client must validate arguments and check permissions before execution.
+**Function calls.** Both upstreams accept client function definitions and `tool_choice` (auto, none, required, or a named function). The Platform API key path forwards them unchanged and also accepts explicit `reasoning_effort`. The subscription path groups functions in a Responses namespace and converts completed function calls back to Chat Completions tool calls. Returned function calls must be declared for this request and respect its tool choice: `none` disallows a call, `required` requires a call, and a named choice requires that function. The gateway never executes tools. The client must validate arguments and check permissions before execution.
 
 The client sends the assistant call and its string-content `role: "tool"` result back with the same `tool_call_id`. This is a second, independently queued and metered request; PlanValve does not retain the conversation for it. `response_format` applies to the final text answer, not the tool arguments.
 
 Each assistant tool call requires exactly one result before the next non-tool message or the end of the request. Parallel results can arrive in any order. Before returning a tool turn, Platform checks that the compact request can carry its existing history/options, the assistant turn, and a result envelope plus 1 KiB of encoded content per call within the 1 MiB request limit. Larger tool outputs or additional messages may still exceed that limit.
 
-**ChatGPT subscription:** this gateway translates text/JSON requests to Responses. It rejects these tool messages, tool controls and `reasoning_effort` before dispatch, including in the LOTUS profile. It does not retry them against the Platform API.
+**ChatGPT subscription:** function turns and their results are sent as Responses input items with the original call ID. If a function omits `strict`, the gateway sends `strict: false` to preserve the Chat Completions default rather than letting Responses normalize the schema. A tool turn is not a text/JSON answer.
+
+Subscription output is limited to 2 MiB of UTF-8 text and function arguments combined. A follow-up request must independently fit the 1 MiB request limit, including history and tool results.
+
+PlanValve does not replay Responses reasoning items through Chat Completions history. One-shot function answers do not need a follow-up, but this translation does not support continuations that require those reasoning items. See [OpenAI's function-calling guide](https://developers.openai.com/api/docs/guides/function-calling). Other tool types and `reasoning_effort` remain unsupported, including in the LOTUS profile. A subscription request never falls back to the Platform API.
 
 Responses reads text deltas and the terminal event, captures usage, and cancels remaining stream reading. Success requires response.completed/status=completed and valid output/usage. Failed/incomplete events, explicit errors, interruption and timeout remain errors. Chat Completions requires one complete text choice (`stop`) or function turn (`tool_calls`), with valid usage in either case. A truncated or refused response is not a successful completion.
 
@@ -36,7 +40,7 @@ Core input/output/total must be nonnegative integers with consistent sums. Chat 
 
 ## Dispatch and failures
 
-If completed output with valid usage fails local JSON or schema validation, only that request fails (HTTP 502). Its tokens count toward the budget. Queued work continues subject to the usual limits, including any upstream cooldown or pause.
+When the upstream completes with valid usage, local validation errors fail only that request (HTTP 502). This covers invalid JSON, schema mismatches, invalid subscription function turns and oversized final arguments. The tokens count toward the budget. Queued work continues subject to the usual limits, including any upstream cooldown or pause. Crossing the size limit mid-stream before usage is known still pauses dispatch.
 
 Configurable concurrency (default 1), FIFO, bounded queue/wait deadline and actual-send spacing. Optional maxRequestsPerMinute is a smooth upper bound: interval = max(configured interval, ceil(60000 / RPM), run slowdown). This does not offer window-boundary bursts or estimate official TPM. Request budgets are checked atomically before fetch; observed tokens stop future sends but already dispatched calls can overshoot. No deduplication, retries, repair calls or billing fallback.
 
