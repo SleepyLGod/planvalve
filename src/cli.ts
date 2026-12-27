@@ -38,13 +38,13 @@ if (args.length && !(args.length === 2 && args[0] === "--config")) {
     };
     let stopping = false;
     let pendingReport: NodeJS.Timeout | undefined;
-    const stop = async (exportFinal = true) => {
+    const stop = async () => {
       if (stopping) return;
       stopping = true;
       clearTimeout(pendingReport);
       try {
         await gateway.close();
-        if (exportFinal) save();
+        save();
       } catch (error) {
         console.error(
           "Shutdown failed:",
@@ -64,7 +64,7 @@ if (args.length && !(args.length === 2 && args[0] === "--config")) {
           error instanceof Error ? error.message : String(error),
         );
         process.exitCode = 1;
-        void stop(false);
+        void stop();
       }
     };
     gateway.server.on("ledgerChanged", () => {
