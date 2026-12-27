@@ -26,6 +26,8 @@ Each assistant tool call requires exactly one result before the next non-tool me
 
 **ChatGPT subscription:** function turns and their results are sent as Responses input items with the original call ID. If a function omits `strict`, the gateway sends `strict: false` to preserve the Chat Completions default rather than letting Responses normalize the schema. A tool turn is not a text/JSON answer.
 
+Subscription output is limited to 2 MiB of UTF-8 text and function arguments combined. A follow-up request must independently fit the 1 MiB request limit, including history and tool results.
+
 PlanValve does not replay Responses reasoning items through Chat Completions history. One-shot function answers do not need a follow-up, but this translation does not support continuations that require those reasoning items. See [OpenAI's function-calling guide](https://developers.openai.com/api/docs/guides/function-calling). Other tool types and `reasoning_effort` remain unsupported, including in the LOTUS profile. A subscription request never falls back to the Platform API.
 
 Responses reads text deltas and the terminal event, captures usage, and cancels remaining stream reading. Success requires response.completed/status=completed and valid output/usage. Failed/incomplete events, explicit errors, interruption and timeout remain errors. Chat Completions requires one complete text choice (`stop`) or function turn (`tool_calls`), with valid usage in either case. A truncated or refused response is not a successful completion.

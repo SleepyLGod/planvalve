@@ -524,17 +524,29 @@ test("subscription translates a function turn and carries its result into the ne
   assert.equal(sent[2]!.tools[0].tools[0].strict, true);
 });
 
-for (const streamed of [true, false]) {
-  test(`subscription rejects oversized function arguments ${streamed ? "during streaming" : "at completion"}`, async (t) => {
+for (const [streamed, extraBytes] of [
+  [true, 0],
+  [true, 1],
+  [false, 0],
+  [false, 1],
+] as const) {
+  test(`subscription ${streamed ? "streamed" : "terminal-only"} arguments with text at 2 MiB + ${extraBytes} UTF-8 bytes`, async (t) => {
+    const limit = 2 * 1024 * 1024;
+    const text = "结果🙂";
+    const room =
+      limit - Buffer.byteLength(text + JSON.stringify({ value: "" }));
     const argumentsJson = JSON.stringify({
-      value: "x".repeat(2 * 1024 * 1024),
+      value:
+        "字".repeat(Math.floor(room / 3)) + "x".repeat((room % 3) + extraBytes),
     });
+    assert.equal(Buffer.byteLength(text + argumentsJson), limit + extraBytes);
     const middle = Math.floor(argumentsJson.length / 2);
     const fragments = [
       argumentsJson.slice(0, middle),
       argumentsJson.slice(middle),
     ];
     const events = [
+      { type: "response.output_text.delta", delta: text },
       ...(streamed
         ? fragments.map((delta) => ({
             type: "response.function_call_arguments.delta",
@@ -576,8 +588,17 @@ for (const streamed of [true, false]) {
         tool_choice: "required",
       }),
     });
+    const result = await response.json();
+    if (extraBytes === 0) {
+      assert.equal(response.status, 200);
+      const message = result.choices[0].message;
+      assert.equal(message.content, text);
+      assert.equal(message.tool_calls[0].function.arguments, argumentsJson);
+      assert.equal(result.usage.total_tokens, 71);
+      return;
+    }
     assert.equal(response.status, 502);
-    assert.equal((await response.json()).error.code, "response_too_large");
+    assert.equal(result.error.code, "response_too_large");
     assert.equal(
       gateway.records[0]!.usage?.total_tokens,
       streamed ? undefined : 71,

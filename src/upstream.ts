@@ -103,8 +103,8 @@ export async function collectResponses(
   onFailure: (error: GatewayError) => void = () => {},
   timing?: RequestTiming,
 ): Promise<string | FunctionTurn> {
-  const checkOutputSize = (length: number) => {
-    if (length > 2 * 1024 * 1024)
+  const checkOutputSize = (bytes: number) => {
+    if (bytes > 2 * 1024 * 1024)
       throw new GatewayError(
         502,
         "response_too_large",
@@ -131,7 +131,8 @@ export async function collectResponses(
     return failure;
   };
   let refused = false;
-  let streamedArgumentsLength = 0;
+  let textBytes = 0;
+  let streamedArgumentBytes = 0;
   let text = "",
     doneText: string | undefined,
     terminal: any;
@@ -150,11 +151,12 @@ export async function collectResponses(
         );
       if (event.type === "response.output_text.delta") {
         if (event.delta) timing?.text();
+        textBytes += Buffer.byteLength(event.delta);
         text += event.delta;
       } else if (event.type === "response.function_call_arguments.delta") {
         if (event.delta) {
-          streamedArgumentsLength += event.delta.length;
           timing?.toolArguments();
+          streamedArgumentBytes += Buffer.byteLength(event.delta);
         }
       } else if (
         event.type === "response.refusal.delta" ||
@@ -191,7 +193,7 @@ export async function collectResponses(
         if (record.usage) timing?.completedUpstream();
         break; // SDK iterator cleanup cancels the body; completion does not require EOF.
       } else if (event.type === "error") throw fail(event.code);
-      checkOutputSize(text.length + streamedArgumentsLength);
+      checkOutputSize(textBytes + streamedArgumentBytes);
     }
   } catch (error) {
     // Named SSE errors are thrown by the SDK instead of yielded as events.
@@ -236,8 +238,8 @@ export async function collectResponses(
     // Completed calls may arrive without deltas. Check the final output independently.
     checkOutputSize(
       completion.message.tool_calls.reduce(
-        (length, call) => length + call.function.arguments.length,
-        text.length,
+        (bytes, call) => bytes + Buffer.byteLength(call.function.arguments),
+        textBytes,
       ),
     );
     timing?.markToolTurn();
