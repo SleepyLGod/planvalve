@@ -38,6 +38,8 @@ Core input/output/total must be nonnegative integers with consistent sums. Chat 
 
 ## Dispatch and failures
 
+If completed output with valid usage fails local JSON or schema validation, only that request fails (HTTP 502). Its tokens count toward the budget. Queued work continues subject to the usual limits, including any upstream cooldown or pause.
+
 Configurable concurrency (default 1), FIFO, bounded queue/wait deadline and actual-send spacing. Optional maxRequestsPerMinute is a smooth upper bound: interval = max(configured interval, ceil(60000 / RPM), run slowdown). This does not offer window-boundary bursts or estimate official TPM. Request budgets are checked atomically before fetch; observed tokens stop future sends but already dispatched calls can overshoot. No deduplication, retries, repair calls or billing fallback.
 
 Recognized temporary rate/overload errors with a reliable Retry-After or exhausted-bucket reset hold unsent work. Later independent calls can continue; the failed call is never requeued. Valid longer hints extend cooldown; malformed or missing reset fields do not invalidate another reliable hint. slow_down doubles the run effective interval. Quota, balance, identity/permission, unknown errors and storage failures pause new dispatch; in-flight calls still settle. Subscription streamed usage-limit errors retain their code even with HTTP 200. Waiting is not a promise of recovery; restarting does not reset official quota.
@@ -48,7 +50,11 @@ Queue wait ends when execution starts; the execution deadline includes preparati
 
 SQLite completion must persist before HTTP success. Storage failure pauses dispatch. Old unfinished records are last-known history, never current execution or resumable work.
 
+The CLI writes the JSON report at startup and on graceful shutdown. During a run it batches changes into at most one export per second. Use the monitoring endpoints for current state.
+
 ## Monitoring and access
+
+Offline history includes only runs explicitly marked offline, even in a shared SQLite database. The standalone probe sees only its own run. Authenticated gateways retain access to the full database history.
 
 - `GET /_gateway/status`: mode/upstream, redacted authorization state, pause reason, queue preparing/inFlight counts, dispatch state/countdown/effective interval, last observed upstream rate headers, limits, budgets, usage completeness, unknown accountBalance/actualCost and storage health.
 - `GET /_gateway/requests`: newest first, optional run_id and before cursor, default limit 50 / maximum 200.

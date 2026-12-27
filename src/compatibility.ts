@@ -2,6 +2,7 @@ import { Ajv } from "ajv";
 import type { ValidateFunction } from "ajv";
 import { GatewayError, type ObjectValue, type LedgerRecord } from "./types.ts";
 export const MAX_REQUEST_BYTES = 1024 * 1024;
+export class OutputValidationError extends GatewayError {}
 const FUNCTION_NAMESPACE = "client_functions";
 const ajv = new Ajv({
   strictSchema: true,
@@ -368,20 +369,20 @@ export function translate(
       try {
         parsed = JSON.parse(text);
       } catch {
-        throw new GatewayError(
+        throw new OutputValidationError(
           502,
           "invalid_json",
           "Upstream output is not valid JSON; no repair attempted",
         );
       }
       if (!object(parsed))
-        throw new GatewayError(
+        throw new OutputValidationError(
           502,
           "invalid_json",
           "JSON output must be an object",
         );
       if (validator && !validator(parsed))
-        throw new GatewayError(
+        throw new OutputValidationError(
           502,
           "schema_mismatch",
           "Upstream JSON does not match the supplied schema",

@@ -44,7 +44,12 @@ test("network guard catches an attempted external request before a socket connec
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /OFFLINE_NETWORK_DENIED/);
 });
-test("CLI starts only offline on loopback and writes a useful report", async () => {
+test("CLI exports while running and flushes on SIGTERM", () =>
+  checkCliReport("signal"));
+test("CLI flushes after a transient export failure and still exits nonzero", () =>
+  checkCliReport("write-error"));
+
+async function checkCliReport(shutdown: "signal" | "write-error") {
   await mkdir(new URL("../reports", import.meta.url), { recursive: true });
   const config = new URL("../reports/cli-test-config.json", import.meta.url);
   await writeFile(
@@ -57,11 +62,27 @@ test("CLI starts only offline on loopback and writes a useful report", async () 
     }),
   );
   assert.equal(loadConfig(config.pathname).port, 0);
+  // Fail only the first scheduled report write in the isolated CLI process.
+  const failOnce = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeFileSync;
+    let reports = 0;
+    fs.writeFileSync = (path, ...args) => {
+      if (String(path).endsWith("cli-smoke.json") && ++reports === 2)
+        throw new Error("temporary export failure");
+      return write(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
   const child = spawn(
     process.execPath,
     [
       "--import",
       "./tests/network-guard.ts",
+      ...(shutdown === "write-error"
+        ? ["--import", "data:text/javascript," + encodeURIComponent(failOnce)]
+        : []),
       "src/cli.ts",
       "--config",
       config.pathname,
@@ -100,27 +121,53 @@ test("CLI starts only offline on loopback and writes a useful report", async () 
     );
     assert.equal(startup.mode, "offline-only");
     assert(new URL(startup.url).hostname === "127.0.0.1");
-    const response = await fetch(startup.url + "/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: "offline-model",
-        messages: [{ role: "user", content: "test" }],
-      }),
-    });
+    const reportFile = new URL("../reports/cli-smoke.json", import.meta.url);
+    const initial = (await stat(reportFile)).mtimeMs;
+    const post = () =>
+      fetch(startup.url + "/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "offline-model",
+          messages: [{ role: "user", content: "test" }],
+        }),
+      });
+    const response = await post();
     assert.equal(response.status, 200);
     await response.json();
-    const reportFile = new URL("../reports/cli-smoke.json", import.meta.url);
+    if (shutdown === "write-error") {
+      const timer = setTimeout(() => child.kill("SIGTERM"), 10000);
+      try {
+        assert.equal(await closed, 1, stderr);
+      } finally {
+        clearTimeout(timer);
+      }
+      assert.match(stderr, /Report write failed: temporary export failure/);
+      const final = JSON.parse(await readFile(reportFile, "utf8"));
+      assert.equal(final.mockAttempts, 1);
+      assert.equal(final.totals.totalTokens, 71);
+      return;
+    }
+    const deadline = Date.now() + 5000;
+    while ((await stat(reportFile)).mtimeMs === initial) {
+      assert(Date.now() < deadline, "running CLI did not export the request");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     const before = (await stat(reportFile)).mtimeMs;
     await new Promise((resolve) => setTimeout(resolve, 20));
     await (await fetch(startup.url + "/_gateway/status")).json();
+    assert.equal(
+      JSON.parse(await readFile(reportFile, "utf8")).mockAttempts,
+      1,
+    );
     assert.equal(
       (await stat(reportFile)).mtimeMs,
       before,
       "monitoring must not rewrite the JSON report",
     );
+    assert.equal((await post()).status, 200);
   } finally {
-    child.kill("SIGTERM");
+    if (child.exitCode === null) child.kill("SIGTERM");
   }
   assert.equal(await closed, 0, stderr);
   const report = JSON.parse(
@@ -129,10 +176,10 @@ test("CLI starts only offline on loopback and writes a useful report", async () 
       "utf8",
     ),
   );
-  assert.equal(report.mockAttempts, 1);
-  assert.equal(report.totals.totalTokens, 71);
+  assert.equal(report.mockAttempts, 2);
+  assert.equal(report.totals.totalTokens, 142);
   assert.equal(report.realApiSupported, false);
-});
+}
 test("timer values cannot overflow Node timers and inherited field names are rejected", () => {
   for (const c of [
     { upstreamTimeoutMs: 4294967296 },

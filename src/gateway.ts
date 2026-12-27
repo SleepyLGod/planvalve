@@ -24,6 +24,7 @@ import {
   translate,
   normalizeUsage,
   object,
+  OutputValidationError,
   MAX_REQUEST_BYTES,
 } from "./compatibility.ts";
 import { MockTransport, type MockOptions } from "./mock.ts";
@@ -117,13 +118,9 @@ export function createGateway(
   let attempts = 0;
   const runId = randomUUID();
   const startedAt = new Date().toISOString();
-  const history = new History(config.databasePath);
+  const history = new History(config.databasePath, mode);
   try {
-    history.start(runId, startedAt, {
-      mode,
-      model,
-      profile: config.profile,
-    });
+    history.start(runId, startedAt, { model, profile: config.profile });
   } catch (error) {
     history.close();
     throw error;
@@ -635,15 +632,19 @@ export function createGateway(
                   "stream_interrupted",
                   "Upstream stream failed",
                 );
-          const decision = signal.aborted
-            ? { action: "pause" as const, reason: "timeout" }
-            : rateDecision(
+          // Local output validation says nothing about upstream availability.
+          if (signal.aborted)
+            applyRate(current, { action: "pause", reason: "timeout" });
+          else if (!(error instanceof OutputValidationError))
+            applyRate(
+              current,
+              rateDecision(
                 current.upstreamHttp?.status === 200 ? 200 : failure.status,
                 failure.code,
                 current.rateLimit?.headers ?? {},
                 Date.now(),
-              );
-          applyRate(current, decision);
+              ),
+            );
           current.status =
             current.inferenceDispatched === false
               ? "failed"
