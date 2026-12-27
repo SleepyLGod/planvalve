@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { once } from "node:events";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -230,7 +231,57 @@ test("invalid JSON/schema, unsupported requests, unknown models and parameters a
     }),
   );
   assert.equal(r.status, 502);
+  assert.equal((await r.json()).error.code, "schema_mismatch");
   assert.equal(gateway.mock.calls, 1);
+  assert.equal(gateway.records[0]!.status, "failed");
+  assert.equal(gateway.status().budget.tokens.used, 71);
+  assert.equal((await post(body())).status, 200);
+});
+test("invalid JSON output fails one request without dropping queued work", async (t) => {
+  const f = fixture();
+  f.events = [
+    { type: "response.output_text.delta", delta: "not JSON" },
+    f.events.at(-1)!,
+  ];
+  const { gateway, post } = await setup({ fixture: f, stopAfterTokens: 142 });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const send = gateway.mock.fetch;
+  gateway.mock.fetch = async (...args) => {
+    await gate;
+    return send(...args);
+  };
+  t.after(() => {
+    release();
+    return gateway.close();
+  });
+  const accepted = once(gateway.server, "ledgerChanged");
+  const first = post(body({ response_format: { type: "json_object" } }));
+  await accepted;
+  const second = post(body());
+  while (gateway.records.length < 2)
+    await once(gateway.server, "ledgerChanged");
+  assert.equal(gateway.status().queue.waiting, 1);
+  release();
+  const failed = await first;
+  assert.equal(failed.status, 502);
+  assert.equal((await failed.json()).error.code, "invalid_json");
+  assert.equal((await second).status, 200);
+  assert.equal(gateway.status().budget.tokens.used, 142);
+  assert.equal((await post(body())).status, 429);
+  assert.equal(gateway.mock.calls, 2);
+});
+test("an upstream failure named invalid_json still pauses dispatch", async (t) => {
+  const f = fixture();
+  f.events.at(-1)!.type = "response.failed";
+  response(f).status = "failed";
+  response(f).error = { code: "invalid_json" };
+  const { gateway, post } = await setup({ fixture: f });
+  t.after(() => gateway.close());
+  assert.equal((await post(body())).status, 502);
+  assert.equal(gateway.status().pauseReason, "invalid_json");
 });
 test("LOTUS compatibility omissions are explicit and recorded", async (t) => {
   const { gateway, post } = await setup({ profile: "lotus" });

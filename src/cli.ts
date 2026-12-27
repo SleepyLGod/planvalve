@@ -36,27 +36,15 @@ if (args.length && !(args.length === 2 && args[0] === "--config")) {
         mode: 0o600,
       });
     };
-    gateway.server.on("ledgerChanged", () => {
-      try {
-        save();
-      } catch (error) {
-        console.error(
-          "Report write failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-        process.exitCode = 1;
-        void gateway
-          .close()
-          .catch((error) => console.error("Close failed:", String(error)));
-      }
-    });
     let stopping = false;
-    const stop = async () => {
+    let pendingReport: NodeJS.Timeout | undefined;
+    const stop = async (exportFinal = true) => {
       if (stopping) return;
       stopping = true;
+      clearTimeout(pendingReport);
       try {
         await gateway.close();
-        save();
+        if (exportFinal) save();
       } catch (error) {
         console.error(
           "Shutdown failed:",
@@ -65,6 +53,24 @@ if (args.length && !(args.length === 2 && args[0] === "--config")) {
         process.exitCode = 1;
       }
     };
+    // SQLite persists each change. Coalesce full exports even under steady traffic.
+    const exportReport = () => {
+      pendingReport = undefined;
+      try {
+        save();
+      } catch (error) {
+        console.error(
+          "Report write failed:",
+          error instanceof Error ? error.message : String(error),
+        );
+        process.exitCode = 1;
+        void stop(false);
+      }
+    };
+    gateway.server.on("ledgerChanged", () => {
+      if (!stopping && !pendingReport)
+        pendingReport = setTimeout(exportReport, 1000).unref();
+    });
     process.once("SIGINT", () => void stop());
     process.once("SIGTERM", () => void stop());
     const url = await gateway.listen();

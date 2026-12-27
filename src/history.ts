@@ -1,11 +1,30 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, chmodSync } from "node:fs";
 import { dirname } from "node:path";
-import type { LedgerRecord, HistoryRecord, RequestPage } from "./types.ts";
+import type {
+  LedgerRecord,
+  HistoryRecord,
+  RequestPage,
+  StatusSnapshot,
+} from "./types.ts";
+
+// Both unauthenticated modes must scope reads before filtering or paging.
+const visibleRequests = `SELECT cursor,run_id,record_json FROM requests
+  WHERE (
+    :mode IN ('chatgpt-subscription', 'openai-api-key')
+    OR (:mode = 'subscription-probe' AND run_id = :currentRun)
+    OR (:mode = 'offline-only' AND run_id IN (
+      SELECT id FROM runs
+      WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.mode') END = 'offline-only'
+    ))
+  )`;
+
 /** The gateway is the sole owner of this connection; monitoring queries are read-only. */
 export class History {
   private db: DatabaseSync;
-  constructor(path: string) {
+  private readonly mode: StatusSnapshot["mode"];
+  constructor(path: string, mode: StatusSnapshot["mode"]) {
+    this.mode = mode;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path, { timeout: 1000 });
     try {
@@ -21,10 +40,14 @@ export class History {
       throw error;
     }
   }
-  start(runId: string, startedAt: string, metadata: unknown): void {
+  start(
+    runId: string,
+    startedAt: string,
+    metadata: { model: string; profile: string },
+  ): void {
     this.db
       .prepare("INSERT INTO runs(id,started_at,metadata) VALUES(?,?,?)")
-      .run(runId, startedAt, JSON.stringify(metadata));
+      .run(runId, startedAt, JSON.stringify({ ...metadata, mode: this.mode }));
   }
   save(runId: string, record: LedgerRecord): void {
     this.db
@@ -52,17 +75,18 @@ export class History {
   ): RequestPage {
     const rows = this.db
       .prepare(
-        `SELECT cursor,run_id,record_json FROM requests
-      WHERE (? IS NULL OR run_id=?) AND (? IS NULL OR cursor<?)
-      ORDER BY cursor DESC LIMIT ?`,
+        `${visibleRequests}
+          AND (:runId IS NULL OR run_id = :runId)
+          AND (:before IS NULL OR cursor < :before)
+          ORDER BY cursor DESC LIMIT :limit`,
       )
-      .all(
-        options.runId ?? null,
-        options.runId ?? null,
-        options.before ?? null,
-        options.before ?? null,
-        options.limit + 1,
-      );
+      .all({
+        mode: this.mode,
+        currentRun,
+        runId: options.runId ?? null,
+        before: options.before ?? null,
+        limit: options.limit + 1,
+      });
     const more = rows.length > options.limit;
     const items = rows
       .slice(0, options.limit)
@@ -71,8 +95,8 @@ export class History {
   }
   get(currentRun: string, id: string): HistoryRecord | undefined {
     const row = this.db
-      .prepare("SELECT cursor,run_id,record_json FROM requests WHERE id=?")
-      .get(id);
+      .prepare(`${visibleRequests} AND id = :id`)
+      .get({ mode: this.mode, currentRun, id });
     return row ? this.decode(row, currentRun) : undefined;
   }
   finish(runId: string): void {

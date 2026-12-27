@@ -100,25 +100,39 @@ test("CLI starts only offline on loopback and writes a useful report", async () 
     );
     assert.equal(startup.mode, "offline-only");
     assert(new URL(startup.url).hostname === "127.0.0.1");
-    const response = await fetch(startup.url + "/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: "offline-model",
-        messages: [{ role: "user", content: "test" }],
-      }),
-    });
+    const reportFile = new URL("../reports/cli-smoke.json", import.meta.url);
+    const initial = (await stat(reportFile)).mtimeMs;
+    const post = () =>
+      fetch(startup.url + "/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "offline-model",
+          messages: [{ role: "user", content: "test" }],
+        }),
+      });
+    const response = await post();
     assert.equal(response.status, 200);
     await response.json();
-    const reportFile = new URL("../reports/cli-smoke.json", import.meta.url);
+    assert.equal((await stat(reportFile)).mtimeMs, initial);
+    const deadline = Date.now() + 5000;
+    while ((await stat(reportFile)).mtimeMs === initial) {
+      assert(Date.now() < deadline, "running CLI did not export the request");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     const before = (await stat(reportFile)).mtimeMs;
     await new Promise((resolve) => setTimeout(resolve, 20));
     await (await fetch(startup.url + "/_gateway/status")).json();
+    assert.equal(
+      JSON.parse(await readFile(reportFile, "utf8")).mockAttempts,
+      1,
+    );
     assert.equal(
       (await stat(reportFile)).mtimeMs,
       before,
       "monitoring must not rewrite the JSON report",
     );
+    assert.equal((await post()).status, 200);
   } finally {
     child.kill("SIGTERM");
   }
@@ -129,8 +143,8 @@ test("CLI starts only offline on loopback and writes a useful report", async () 
       "utf8",
     ),
   );
-  assert.equal(report.mockAttempts, 1);
-  assert.equal(report.totals.totalTokens, 71);
+  assert.equal(report.mockAttempts, 2);
+  assert.equal(report.totals.totalTokens, 142);
   assert.equal(report.realApiSupported, false);
 });
 test("timer values cannot overflow Node timers and inherited field names are rejected", () => {

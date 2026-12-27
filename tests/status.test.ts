@@ -168,6 +168,54 @@ test("SQLite retains previous runs and preserves raw usage without prompt bodies
   }
 });
 
+test("offline history filters shared runs before pagination and detail lookup", async (t) => {
+  const path = databasePath();
+  const s = await setup({ databasePath: path });
+  t.after(() => s.gateway.close());
+  const hidden = [
+    "chatgpt-subscription",
+    "openai-api-key",
+    "subscription-probe",
+    "legacy",
+  ];
+  const db = new DatabaseSync(path);
+  try {
+    for (const mode of ["offline-only", ...hidden]) {
+      db.prepare("INSERT INTO runs(id,started_at,metadata) VALUES(?,?,?)").run(
+        mode,
+        new Date().toISOString(),
+        JSON.stringify(mode === "legacy" ? {} : { mode }),
+      );
+      db.prepare(
+        "INSERT INTO requests(id,run_id,record_json) VALUES(?,?,?)",
+      ).run(mode, mode, JSON.stringify({ id: mode }));
+    }
+  } finally {
+    db.close();
+  }
+  assert.equal((await s.post()).status, 200);
+  const route = "/_gateway/requests";
+  const first = await s.get(route + "?limit=1");
+  assert.equal(first.items[0].id, s.gateway.records[0]!.id);
+  const next = await s.get(route + "?limit=1&before=" + first.nextCursor);
+  assert.equal(next.items[0].id, "offline-only");
+  assert.equal(next.nextCursor, null);
+  for (const id of hidden) {
+    assert.deepEqual((await s.get(route + "?run_id=" + id)).items, []);
+    assert.equal((await fetch(s.url + route + "/" + id)).status, 404);
+  }
+  const authenticated = await setup(
+    { databasePath: path, upstream: "openai-api-key", model: "offline-model" },
+    { localKey: "test-local-key-private", apiKey: "test-api-key-private" },
+  );
+  t.after(() => authenticated.gateway.close());
+  assert.equal(
+    (await authenticated.get(route)).items.length,
+    hidden.length + 2,
+  );
+  assert.equal((await authenticated.get(route + "/legacy")).historical, true);
+});
+
 test("request history pages newest first with a stable cursor", async (t) => {
   const s = await setup();
   t.after(() => s.gateway.close());
