@@ -40,7 +40,7 @@ Core input/output/total must be nonnegative integers with consistent sums. Chat 
 
 ## Dispatch and failures
 
-If completed output with valid usage fails local JSON or schema validation, only that request fails (HTTP 502). Its tokens count toward the budget. Queued work continues subject to the usual limits, including any upstream cooldown or pause.
+When the upstream completes with valid usage, local validation errors fail only that request (HTTP 502). This covers invalid JSON, schema mismatches, invalid subscription function turns and oversized final arguments. The tokens count toward the budget. Queued work continues subject to the usual limits, including any upstream cooldown or pause. Crossing the size limit mid-stream before usage is known still pauses dispatch.
 
 Configurable concurrency (default 1), FIFO, bounded queue/wait deadline and actual-send spacing. Optional maxRequestsPerMinute is a smooth upper bound: interval = max(configured interval, ceil(60000 / RPM), run slowdown). This does not offer window-boundary bursts or estimate official TPM. Request budgets are checked atomically before fetch; observed tokens stop future sends but already dispatched calls can overshoot. No deduplication, retries, repair calls or billing fallback.
 

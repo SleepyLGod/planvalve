@@ -8,7 +8,11 @@ import { validateConfig } from "../src/config.ts";
 import { History } from "../src/history.ts";
 import { officialUpstream } from "../src/upstream.ts";
 import { Redactor } from "../src/privacy.ts";
-import { responsesCompletion, translate } from "../src/compatibility.ts";
+import {
+  OutputValidationError,
+  responsesCompletion,
+  translate,
+} from "../src/compatibility.ts";
 import type { LedgerRecord } from "../src/types.ts";
 test("request records and dispatch callbacks remain isolated under reversed completion", async () => {
   const calls = [0, 0];
@@ -431,9 +435,12 @@ test("subscription preserves tool choice and rejects unexpected function calls",
     [named, [{ ...item, status: "incomplete" }]],
     [payload("none"), [item]],
   ] as const)
-    assert.throws(() => responsesCompletion(options, output, "text"), {
-      code: "upstream_incomplete",
-    });
+    assert.throws(
+      () => responsesCompletion(options, output, "text"),
+      (error) =>
+        error instanceof OutputValidationError &&
+        error.code === "upstream_incomplete",
+    );
 });
 
 test("subscription translates a function turn and carries its result into the next request", async (t) => {
@@ -522,6 +529,9 @@ test("subscription translates a function turn and carries its result into the ne
   assert.equal((await missing.json()).error.code, "upstream_incomplete");
   assert.equal(sent.length, 3);
   assert.equal(sent[2]!.tools[0].tools[0].strict, true);
+  assert.equal(gateway.status().budget.tokens.used, 3 * 71);
+  assert.equal((await post({})).status, 200);
+  assert.equal(sent.length, 4);
 });
 
 for (const [streamed, extraBytes] of [
@@ -603,6 +613,8 @@ for (const [streamed, extraBytes] of [
       gateway.records[0]!.usage?.total_tokens,
       streamed ? undefined : 71,
     );
+    // Only an interrupted stream leaves the upstream outcome unknown.
+    assert.equal(gateway.status().queue.paused, streamed);
   });
 }
 

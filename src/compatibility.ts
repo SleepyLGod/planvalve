@@ -180,7 +180,7 @@ export function responsesCompletion(
         (forced !== undefined && item.name !== forced),
     )
   )
-    throw new GatewayError(
+    throw new OutputValidationError(
       502,
       "upstream_incomplete",
       "Upstream did not return the requested function call turn",

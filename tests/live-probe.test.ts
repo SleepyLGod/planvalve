@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createGateway } from "../src/gateway.ts";
 import { MockTransport } from "../src/mock.ts";
+import { createProbeTransport } from "../src/probe-transport.ts";
 const fixture = JSON.parse(
   readFileSync(
     new URL("../fixtures/observed-json.json", import.meta.url),
@@ -11,21 +12,32 @@ const fixture = JSON.parse(
 );
 test("explicit capped probe transport uses gateway accounting and actual model metadata", async (t) => {
   const transport = new MockTransport(fixture, {});
-  const gateway = (createGateway as any)(
+  const live = createProbeTransport(
+    "fake",
+    () => {},
+    () => {},
+    (_, init) => transport.fetch("http://offline.invalid/v1/responses", init),
+  );
+  const request = {
+    model: "test-subscription-model",
+    messages: [{ role: "user", content: "JSON please" }],
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "answer", strict: true, schema: { type: "object" } },
+    },
+  };
+  const gateway = createGateway(
     { port: 0, databasePath: ":memory:", maxRequests: 1 },
-    { model: "test-subscription-model", fetch: transport.fetch },
+    { model: request.model, fetch: live.fetch },
   );
   t.after(() => gateway.close());
   const url = await gateway.listen();
   const post = () =>
     fetch(url + "/v1/chat/completions", {
       method: "POST",
-      body: JSON.stringify({
-        model: "test-subscription-model",
-        messages: [{ role: "user", content: "JSON please" }],
-        response_format: { type: "json_object" },
-      }),
+      body: JSON.stringify(request),
     });
+  live.expect(request);
   const response = await post();
   assert.equal(response.status, 200);
   const value = await response.json();
@@ -58,47 +70,63 @@ test("live probe entry requires an explicit maximum of one or two model calls", 
       ),
     );
 });
-test("subscription fetch enforces the public endpoint, in-memory bearer and a hard two-call cap", async () => {
-  const { subscriptionFetch } = await import("../src/probe-transport.ts");
-  let sent = 0;
+const textCase = {
+  model: "test-model",
+  messages: [{ role: "user", content: "Reply exactly: OK" }],
+};
+const textPayload = {
+  model: textCase.model,
+  input: textCase.messages,
+  store: false,
+  stream: true,
+};
+test("subscription fetch only sends the current probe case once, with a hard two-call cap", async () => {
+  const attempts: number[] = [];
   const headers: Headers[] = [];
   const fake: typeof fetch = async (input, init) => {
     assert.equal(String(input), "https://api.openai.com/v1/responses");
     assert.equal(init?.redirect, "error");
     headers.push(new Headers(init?.headers));
-    sent++;
     return new Response("ok");
   };
-  const send = subscriptionFetch(
+  const live = createProbeTransport(
     "test-token",
-    () => {},
+    (attempt) => attempts.push(attempt),
     () => {},
     fake,
   );
-  for (let i = 0; i < 2; i++)
-    await send("http://offline.invalid/v1/responses", {
+  const attempt = (extra = {}, url = "http://offline.invalid/v1/responses") =>
+    live.fetch(url, {
       method: "POST",
-      body: JSON.stringify({
-        model: "test-model",
-        input: [],
-        store: false,
-        stream: true,
-      }),
+      body: JSON.stringify({ ...textPayload, ...extra }),
     });
+  await assert.rejects(attempt(), /current probe case/);
+  live.expect(textCase);
+  await assert.rejects(attempt({}, "https://example.com/steal"), /Unexpected/);
+  for (const extra of [
+    { tools: [{ type: "function", name: "lookup" }] },
+    { input: [{ type: "function_call_output", call_id: "x", output: "x" }] },
+    { input: [{ role: "user", content: "different" }] },
+    { model: "other" },
+    { store: true },
+    { stream: false },
+  ])
+    await assert.rejects(attempt(extra), /current probe case/);
+  assert.deepEqual(attempts, []);
+  assert.equal(headers.length, 0);
+  await attempt();
   assert.equal(headers[0]!.get("authorization"), "Bearer test-token");
-  await assert.rejects(() =>
-    send("http://offline.invalid/v1/responses", { method: "POST", body: "{}" }),
-  );
-  assert.equal(sent, 2);
-  await assert.rejects(() =>
-    send("https://example.com/steal", { method: "POST", body: "{}" }),
-  );
-  assert.equal(sent, 2);
+  await assert.rejects(attempt(), /current probe case/);
+  live.expect(textCase);
+  await attempt();
+  live.expect(textCase);
+  await assert.rejects(attempt(), /two-request probe cap/i);
+  assert.deepEqual(attempts, [1, 2]);
+  assert.equal(headers.length, 2);
 });
 test("HTTP error diagnostics are consumed before returning the original response to SDK", async () => {
-  const { subscriptionFetch } = await import("../src/probe-transport.ts");
   let saved = "";
-  const send = subscriptionFetch(
+  const live = createProbeTransport(
     "fake",
     () => {},
     async (_attempt, response) => {
@@ -110,9 +138,10 @@ test("HTTP error diagnostics are consumed before returning the original response
         { status: 403 },
       ),
   );
-  const response = await send("http://offline.invalid/v1/responses", {
+  live.expect(textCase);
+  const response = await live.fetch("http://offline.invalid/v1/responses", {
     method: "POST",
-    body: JSON.stringify({ model: "test", store: false, stream: true }),
+    body: JSON.stringify(textPayload),
   });
   assert.match(saved, /subscription_sharing_user_not_eligible/);
   assert.equal(response.status, 403);

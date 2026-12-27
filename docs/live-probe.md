@@ -15,6 +15,8 @@ After authorization the probe discovers the account's available models, preferri
 1. Text: `Reply exactly: OK`.
 2. Strict JSON schema: 1+1, requiring `{"answer":2}`.
 
+Before each local request, the script authorizes its exact translated Responses body for one send. The transport rejects other payloads and repeats before attaching the account token.
+
 Both requests pass through local Chat Completions HTTP, the existing gateway conversion/accounting/SQLite, the official SDK, and `https://api.openai.com/v1/responses`. No agent prompt or project files are added. Each request sets store=false and stream=true. Concurrency is 1, minimum start interval 3 seconds, SDK retries 0. Both the gateway and explicit transport cap attempts at two. Any failure or unexpected output stops the run without retry or billing fallback. The 3000-token stop threshold applies after observed usage; it is not a server output cap.
 
 Evidence is saved under a new `reports/subscription-probe-TIMESTAMP/` directory: attempt markers, model, cases, raw usage, redacted HTTP errors, terminal-event errors, gateway ledger and separate SQLite. The bilingual snapshots are status-zh.txt and status-en.txt. The gateway and authorization listener close when the probe finishes.

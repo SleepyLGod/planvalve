@@ -8,6 +8,7 @@ import {
   normalizeUsage,
   functionCalls,
   MAX_REQUEST_BYTES,
+  OutputValidationError,
   responsesCompletion,
   type FunctionTurn,
 } from "./compatibility.ts";
@@ -103,9 +104,9 @@ export async function collectResponses(
   onFailure: (error: GatewayError) => void = () => {},
   timing?: RequestTiming,
 ): Promise<string | FunctionTurn> {
-  const checkOutputSize = (bytes: number) => {
+  const checkOutputSize = (bytes: number, SizeError = GatewayError) => {
     if (bytes > 2 * 1024 * 1024)
-      throw new GatewayError(
+      throw new SizeError(
         502,
         "response_too_large",
         "Upstream completion exceeds 2 MiB",
@@ -241,6 +242,7 @@ export async function collectResponses(
         (bytes, call) => bytes + Buffer.byteLength(call.function.arguments),
         textBytes,
       ),
+      OutputValidationError,
     );
     timing?.markToolTurn();
   }
